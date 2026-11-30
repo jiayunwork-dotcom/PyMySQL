@@ -38,6 +38,7 @@ from .err import (
     ProgrammingError,
     Warning,
 )
+from .local_infile import LocalInfilePolicy
 from .times import (
     Date,
     DateFromTicks,
@@ -159,6 +160,7 @@ __all__ = [
     "IntegrityError",
     "InterfaceError",
     "InternalError",
+    "LocalInfilePolicy",
     "MySQLError",
     "NotSupportedError",
     "OperationalError",

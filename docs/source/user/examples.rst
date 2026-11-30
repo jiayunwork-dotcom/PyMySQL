@@ -57,3 +57,66 @@ This example will print:
 .. code:: python
 
     {'id': 1, 'password': 'very-secret'}
+
+
+.. _load-data-local-infile:
+
+LOAD DATA LOCAL INFILE
+----------------------
+
+With ``local_infile=True`` the MySQL protocol lets the *server* decide which
+local file the client sends back.  A malicious or compromised server can
+request any file the client process can read (for example ``/etc/passwd`` or
+private keys), even in response to an ordinary ``SELECT``.
+
+``LocalInfilePolicy`` confines ``LOAD DATA LOCAL INFILE`` to files you choose.
+``local_infile`` stays the master switch: the policy is only consulted when
+both are enabled.  Without a policy, PyMySQL keeps its historical behavior.
+
+.. code:: python
+
+    import pymysql
+    from pymysql import LocalInfilePolicy
+
+    # Only files below /var/lib/mysql-load may be sent, never more than 10 MiB
+    # each.  Symbolic links are rejected and every file has to be a regular
+    # file.
+    policy = LocalInfilePolicy(
+        root="/var/lib/mysql-load",
+        max_bytes=10 * 1024 * 1024,
+    )
+
+    connection = pymysql.connect(
+        host="localhost",
+        user="user",
+        password="passwd",
+        local_infile=True,
+        local_infile_policy=policy,
+    )
+
+    with connection.cursor() as cursor:
+        # Parameter binding produces the final statement text; the policy
+        # compares the filename in it with the filename the server requests.
+        cursor.execute(
+            "LOAD DATA LOCAL INFILE %s INTO TABLE events "
+            "FIELDS TERMINATED BY ','",
+            ("daily.csv",),
+        )
+    connection.commit()
+
+With a policy in place a file is only sent when:
+
+* the statement executed by the current cursor is a single
+  ``LOAD DATA LOCAL INFILE`` statement (multi-statement queries are denied);
+* the filename requested by the server is exactly the filename in the
+  parameter-bound statement;
+* only one file is requested per executed statement;
+* the file, after resolving symlinks, stays inside ``root``, is a regular
+  file and is no larger than ``max_bytes`` (a file of exactly
+  ``max_bytes`` is allowed).
+
+A request that fails any of these checks is answered with the empty packet
+required by the protocol and then raises
+:class:`pymysql.err.OperationalError`; the connection remains usable and the
+next ``execute()`` starts with no inherited authorization.  A policy object
+is stateless and may be shared safely between connections and threads.

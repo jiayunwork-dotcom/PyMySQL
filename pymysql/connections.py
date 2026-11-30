@@ -10,6 +10,7 @@ import os
 import socket
 import struct
 import sys
+import threading
 import traceback
 import warnings
 
@@ -17,6 +18,11 @@ from . import VERSION_STRING, _auth, converters, err
 from .charset import charset_by_id, charset_by_name
 from .constants import CLIENT, COMMAND, CR, ER, FIELD_TYPE, SERVER_STATUS
 from .cursors import Cursor
+from .local_infile import (
+    LocalInfilePolicy,
+    _LocalInfileStatement,
+    statement_filename,
+)
 from .optionfile import Parser
 from .protocol import (
     EOFPacketWrapper,
@@ -148,6 +154,13 @@ class Connection:
     :param read_default_group: Group to read from in the configuration file.
     :param autocommit: Autocommit mode. None means use server default. (default: False)
     :param local_infile: Boolean to enable the use of LOAD DATA LOCAL command. (default: False)
+    :param local_infile_policy: Optional :class:`~pymysql.LocalInfilePolicy`
+        restricting which files the server may request through
+        ``LOAD DATA LOCAL INFILE``.  Ignored unless ``local_infile`` is true.
+        When set, a file is only sent if the current cursor's statement is a
+        single ``LOAD DATA LOCAL INFILE`` statement whose filename matches the
+        server request, and the file passes the policy's root, symlink and
+        size checks. (default: None, legacy behavior)
     :param max_allowed_packet: Max size of packet sent to server in bytes. (default: 16MB)
         Only used to limit size of "LOAD LOCAL INFILE" data packet smaller than default (16KB).
     :param defer_connect: Don't explicitly connect on construction - wait for connect call.
@@ -196,6 +209,7 @@ class Connection:
         read_default_group=None,
         autocommit=False,
         local_infile=False,
+        local_infile_policy=None,
         max_allowed_packet=16 * 1024 * 1024,
         defer_connect=False,
         auth_plugin_map=None,
@@ -235,6 +249,24 @@ class Connection:
         self._local_infile = bool(local_infile)
         if self._local_infile:
             client_flag |= CLIENT.LOCAL_FILES
+
+        if local_infile_policy is not None:
+            if not isinstance(local_infile_policy, LocalInfilePolicy):
+                raise TypeError(
+                    "local_infile_policy must be a LocalInfilePolicy instance"
+                )
+            if not self._local_infile:
+                raise ValueError(
+                    "local_infile_policy requires local_infile=True; "
+                    "local_infile remains the master switch for LOAD DATA "
+                    "LOCAL INFILE"
+                )
+        self._local_infile_policy = local_infile_policy
+        # Serializes queries so per-execution LOAD LOCAL authorization cannot
+        # interleave between threads sharing a connection.
+        self._query_lock = threading.Lock()
+        # _LocalInfileStatement for the statement currently in flight, or None.
+        self._local_infile_statement = None
 
         if read_default_group and not read_default_file:
             if sys.platform.startswith("win"):
@@ -587,9 +619,73 @@ class Connection:
         #     print("DEBUG: sending query:", sql)
         if isinstance(sql, str):
             sql = sql.encode(self.encoding)
-        self._execute_command(COMMAND.COM_QUERY, sql)
-        self._affected_rows = self._read_query_result(unbuffered=unbuffered)
+        # The lock makes the per-execution LOAD LOCAL INFILE authorization
+        # atomic: another thread sharing this connection cannot interleave a
+        # statement (and its LOAD_LOCAL packet handling) with this one.
+        with self._query_lock:
+            self._bind_local_infile_statement(sql)
+            try:
+                self._execute_command(COMMAND.COM_QUERY, sql)
+                self._affected_rows = self._read_query_result(unbuffered=unbuffered)
+            finally:
+                # Authorization never outlives the execute() that created it.
+                self._local_infile_statement = None
         return self._affected_rows
+
+    def _bind_local_infile_statement(self, sql):
+        """Register the statement about to run for LOAD LOCAL validation.
+
+        Only a single ``LOAD DATA LOCAL INFILE`` statement creates an
+        authorization slot; everything else (including multi-statement
+        queries) leaves the connection unable to answer a LOAD_LOCAL packet.
+        """
+        policy = self._local_infile_policy
+        if policy is None:
+            self._local_infile_statement = None
+            return
+        no_backslash = bool(
+            self.server_status & SERVER_STATUS.SERVER_STATUS_NO_BACKSLASH_ESCAPES
+        )
+        filename = statement_filename(sql, no_backslash)
+        if filename is None:
+            self._local_infile_statement = None
+        else:
+            self._local_infile_statement = _LocalInfileStatement(filename)
+
+    def _authorize_local_infile(self, requested_filename):
+        """Validate a server LOAD_LOCAL request against the current statement.
+
+        Runs while ``_query_lock`` is held (inside :meth:`query`), so the
+        per-execution state cannot be interleaved with another execute().
+        Returns an open, policy-bounded file object on success.
+        """
+        statement = self._local_infile_statement
+        if statement is None:
+            raise err.OperationalError(
+                CR.CR_LOAD_DATA_LOCAL_INFILE_REJECTED,
+                "LOAD DATA LOCAL INFILE rejected: the executed statement is "
+                "not a single LOAD DATA LOCAL INFILE statement",
+            )
+        if statement.consumed:
+            raise err.OperationalError(
+                CR.CR_LOAD_DATA_LOCAL_INFILE_REJECTED,
+                "LOAD DATA LOCAL INFILE rejected: a file was already sent for "
+                "this statement; only one file request is allowed",
+            )
+        # The LOAD_LOCAL packet payload is raw bytes; statement_filename()
+        # returns the literal in the same byte representation, so this is an
+        # exact byte comparison.
+        if requested_filename != statement.expected_filename:
+            raise err.OperationalError(
+                CR.CR_LOAD_DATA_LOCAL_INFILE_REJECTED,
+                "LOAD DATA LOCAL INFILE rejected: server requested "
+                f"{requested_filename!r} but the executed statement names "
+                f"{statement.expected_filename!r}",
+            )
+        # Mark consumed before opening so a second packet for the same
+        # statement is rejected even if opening the file fails.
+        statement.consumed = True
+        return self._local_infile_policy.open_file(requested_filename)
 
     def next_result(self, unbuffered=False):
         self._affected_rows = self._read_query_result(unbuffered=unbuffered)
@@ -1349,14 +1445,45 @@ class MySQLResult:
                 "**WARN**: Received LOAD_LOCAL packet but local_infile option is false."
             )
         load_packet = LoadLocalPacketWrapper(first_packet)
-        try:
-            _send_local_file(load_packet.filename, conn)
-        finally:
-            # send the empty packet to signify we are done sending data
-            conn.write_packet(b"")
-            ok_packet = conn._read_packet()
-            # If an error occurs while sending the file, exit here without handling
-            # the OK packet.
+        policy = conn._local_infile_policy
+        if policy is None:
+            try:
+                _send_local_file(load_packet.filename, conn)
+            finally:
+                # send the empty packet to signify we are done sending data
+                conn.write_packet(b"")
+                ok_packet = conn._read_packet()
+                # If an error occurs while sending the file, exit here without
+                # handling the OK packet.
+        else:
+            # The policy path keeps the connection usable on rejection: the
+            # protocol-required empty packet is sent first and the server's
+            # reply is drained before the OperationalError is raised.
+            fileobj = None
+            rejection = None
+            try:
+                fileobj = conn._authorize_local_infile(load_packet.filename)
+                _send_local_file_data(fileobj, conn)
+            except err.OperationalError as e:
+                rejection = e
+            finally:
+                if fileobj is not None:
+                    fileobj.close()
+                conn.write_packet(b"")
+                # Drain the server's reply (typically an error or OK packet)
+                # so the next command starts from a clean packet stream.
+                try:
+                    ok_packet = conn._read_packet()
+                except err.MySQLError:
+                    ok_packet = None
+            if rejection is not None:
+                raise rejection
+            if ok_packet is None or not ok_packet.is_ok_packet():
+                raise err.OperationalError(
+                    CR.CR_COMMANDS_OUT_OF_SYNC, "Commands Out of Sync"
+                )
+            self._read_ok_packet(ok_packet)
+            return
 
         if not ok_packet.is_ok_packet():
             raise err.OperationalError(
@@ -1500,19 +1627,27 @@ class MySQLResult:
 
 
 def _send_local_file(filename: str, conn: Connection):
-    """Send data packets from the local file to the server"""
-    packet_size = min(conn.max_allowed_packet, 16 * 1024)
+    """Send data packets from the local file to the server.
 
+    Legacy path used when no :class:`LocalInfilePolicy` is configured.  The
+    filename comes straight from the server packet, exactly as before.
+    """
     try:
         with open(filename, "rb") as file:
-            # 16KB is efficient enough
-            while True:
-                chunk = file.read(packet_size)
-                if not chunk:
-                    break
-                conn.write_packet(chunk)
+            _send_local_file_data(file, conn)
     except OSError as e:
         raise err.OperationalError(
             ER.FILE_NOT_FOUND,
             f"Can't open file '{filename}': {e}",
         )
+
+
+def _send_local_file_data(fileobj, conn: Connection):
+    """Stream an already-open file object to the server in data packets."""
+    packet_size = min(conn.max_allowed_packet, 16 * 1024)
+    # 16KB is efficient enough
+    while True:
+        chunk = fileobj.read(packet_size)
+        if not chunk:
+            break
+        conn.write_packet(chunk)

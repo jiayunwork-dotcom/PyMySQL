@@ -1,5 +1,22 @@
 # Changes
 
+## Unreleased
+
+* Add `LocalInfilePolicy(root, max_bytes, allow_symlinks=False)`, exported as
+  `pymysql.LocalInfilePolicy` and accepted by `pymysql.connect()` and
+  `Connection` through the new `local_infile_policy` parameter.  When
+  `local_infile=True` and a policy is configured, a server LOAD_LOCAL request
+  is only honored when the current cursor's statement is a single
+  `LOAD DATA LOCAL INFILE` statement whose filename matches the server
+  request, the file resolves inside the policy root as a regular file (with
+  symlink components rejected unless `allow_symlinks=True`), and its size is
+  at most `max_bytes`.  Multi-statement queries, second file requests for one
+  statement and files that grow or are replaced during transfer are all
+  rejected; rejections send the protocol empty packet first, raise
+  `OperationalError`, and leave the connection usable.  The policy is
+  stateless and safe to share between connections and threads.  Without a
+  policy the previous `local_infile` behavior is unchanged.
+
 ## v1.2.4 (security fix)
 
 Release date: 2026-11-09
