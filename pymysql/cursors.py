@@ -48,6 +48,7 @@ class Cursor:
         self._executed = None
         self._result = None
         self._rows = None
+        self._limit_error = None
 
     def close(self):
         """
@@ -56,9 +57,13 @@ class Cursor:
         conn = self.connection
         if conn is None:
             return
+        limit_error = self._limit_error
         try:
             while self.nextset():
                 pass
+        except err.ResponseLimitError as e:
+            if e is not limit_error:
+                raise
         finally:
             self.connection = None
 
@@ -78,6 +83,21 @@ class Cursor:
         if not self._executed:
             raise err.ProgrammingError("execute() first")
 
+    def _check_limit(self):
+        """Re-raise a recorded response-limit exceedance.
+
+        Once the query behind this cursor exceeded ``result_max_bytes``,
+        fetching and moving between result sets keep raising the same
+        :class:`pymysql.err.ResponseLimitError` until a new query is
+        executed successfully.
+        """
+        if self._limit_error is not None:
+            raise self._limit_error
+
+    def _record_limit_error(self, e):
+        self._limit_error = e
+        self.description = None
+
     def _conv_row(self, row):
         return row
 
@@ -89,6 +109,7 @@ class Cursor:
 
     def _nextset(self, unbuffered=False):
         """Get the next query set."""
+        self._check_limit()
         conn = self._get_db()
         current_result = self._result
         if current_result is None or current_result is not conn._result:
@@ -97,8 +118,12 @@ class Cursor:
             return None
         self._result = None
         self._clear_result()
-        conn.next_result(unbuffered=unbuffered)
-        self._do_get_result()
+        try:
+            conn.next_result(unbuffered=unbuffered)
+            self._do_get_result()
+        except err.ResponseLimitError as e:
+            self._record_limit_error(e)
+            raise
         return True
 
     def nextset(self):
@@ -162,6 +187,10 @@ class Cursor:
         If args is a list or tuple, %s can be used as a placeholder in the query.
         If args is a dict, %(name)s can be used as a placeholder in the query.
         """
+        # A new query attempt clears a recorded response-limit exceedance;
+        # cleaning up the previous response below may still raise a fresh
+        # one, in which case the new command is not sent.
+        self._limit_error = None
         while self.nextset():
             pass
 
@@ -285,6 +314,7 @@ class Cursor:
 
     def fetchone(self):
         """Fetch the next row."""
+        self._check_limit()
         self._check_executed()
         if self._rows is None or self.rownumber >= len(self._rows):
             return None
@@ -294,6 +324,7 @@ class Cursor:
 
     def fetchmany(self, size=None):
         """Fetch several rows."""
+        self._check_limit()
         self._check_executed()
         if self._rows is None:
             # Django expects () for EOF.
@@ -306,6 +337,7 @@ class Cursor:
 
     def fetchall(self):
         """Fetch all the rows."""
+        self._check_limit()
         self._check_executed()
         if self._rows is None:
             return []
@@ -332,8 +364,13 @@ class Cursor:
     def _query(self, q):
         conn = self._get_db()
         self._clear_result()
-        conn.query(q)
-        self._do_get_result()
+        self._limit_error = None
+        try:
+            conn.query(q)
+            self._do_get_result()
+        except err.ResponseLimitError as e:
+            self._record_limit_error(e)
+            raise
         return self.rowcount
 
     def _clear_result(self):
@@ -419,12 +456,15 @@ class SSCursor(Cursor):
         if conn is None:
             return
 
-        if self._result is not None and self._result is conn._result:
-            self._result._finish_unbuffered_query()
-
+        limit_error = self._limit_error
         try:
+            if self._result is not None and self._result is conn._result:
+                self._result._finish_unbuffered_query()
             while self.nextset():
                 pass
+        except err.ResponseLimitError as e:
+            if e is not limit_error:
+                raise
         finally:
             self.connection = None
 
@@ -433,8 +473,13 @@ class SSCursor(Cursor):
     def _query(self, q):
         conn = self._get_db()
         self._clear_result()
-        conn.query(q, unbuffered=True)
-        self._do_get_result()
+        self._limit_error = None
+        try:
+            conn.query(q, unbuffered=True)
+            self._do_get_result()
+        except err.ResponseLimitError as e:
+            self._record_limit_error(e)
+            raise
         return self.rowcount
 
     def nextset(self):
@@ -442,10 +487,16 @@ class SSCursor(Cursor):
 
     def read_next(self):
         """Read next row."""
-        return self._conv_row(self._result._read_rowdata_packet_unbuffered())
+        self._check_limit()
+        try:
+            return self._conv_row(self._result._read_rowdata_packet_unbuffered())
+        except err.ResponseLimitError as e:
+            self._record_limit_error(e)
+            raise
 
     def fetchone(self):
         """Fetch next row."""
+        self._check_limit()
         self._check_executed()
         row = self.read_next()
         if row is None:
@@ -472,6 +523,7 @@ class SSCursor(Cursor):
 
     def fetchmany(self, size=None):
         """Fetch many."""
+        self._check_limit()
         self._check_executed()
         if size is None:
             size = self.arraysize

@@ -45,6 +45,17 @@ class OperationalError(DatabaseError):
     error occurred during processing, etc."""
 
 
+class ResponseLimitError(OperationalError):
+    """Exception raised when a query response exceeds the connection's
+    ``result_max_bytes`` limit.
+
+    When this is raised, no more of the response is built into results.
+    If the remainder of the response could be discarded within
+    ``result_drain_bytes`` the connection stays usable; otherwise it has
+    been closed.
+    """
+
+
 class IntegrityError(DatabaseError):
     """Exception raised when the relational integrity of the database
     is affected, e.g. a foreign key check fails, duplicate key,

@@ -36,6 +36,7 @@ from .err import (
     NotSupportedError,
     OperationalError,
     ProgrammingError,
+    ResponseLimitError,
     Warning,
 )
 from .local_infile import LocalInfilePolicy
@@ -165,6 +166,7 @@ __all__ = [
     "NotSupportedError",
     "OperationalError",
     "ProgrammingError",
+    "ResponseLimitError",
     "Time",
     "TimeFromTicks",
     "Timestamp",

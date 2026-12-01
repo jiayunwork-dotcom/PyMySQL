@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+* Add per-query response size limits through two new `pymysql.connect()` /
+  `Connection` parameters.  `result_max_bytes=None` accepts None or a
+  positive integer and caps the total payload bytes of a single query
+  response, counted from `Connection.query()` until the whole response has
+  been read: column definitions, rows, status and error packets all share
+  the budget, split-packet fragments add up, the 4-byte packet headers are
+  not counted, and a response that exactly reaches the limit is allowed.
+  `result_max_bytes` cannot be combined with `local_infile`; booleans and
+  other invalid values raise `ValueError`.  When a packet header shows the
+  limit would be exceeded, the payload is not read, result building stops
+  and `pymysql.err.ResponseLimitError` (an `OperationalError`) is raised.
+  With `result_drain_bytes=0` (a non-negative integer) the remainder of the
+  response may still be read and discarded - without converting rows and
+  holding at most 64 KiB of discarded bytes in memory - and the connection
+  stays usable only if the query's final OK, EOF or error packet is reached
+  within that budget; otherwise it is closed.  `Cursor` and `SSCursor`
+  execute, fetch, `nextset()` and close all use the original query's
+  budget; once a query exceeds the limit the cursor's `description` becomes
+  None and `fetchone()`/`fetchmany()`/`fetchall()`/`nextset()` raise the
+  same error until a new query succeeds, while rows already delivered stay
+  usable.
+
 * Add `LocalInfilePolicy(root, max_bytes, allow_symlinks=False)`, exported as
   `pymysql.LocalInfilePolicy` and accepted by `pymysql.connect()` and
   `Connection` through the new `local_infile_policy` parameter.  When

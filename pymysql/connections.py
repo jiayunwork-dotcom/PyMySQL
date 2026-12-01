@@ -97,6 +97,267 @@ def _lenenc_int(i):
         )
 
 
+class _ResultBudget:
+    """Per-query response byte budget.
+
+    One instance is armed by :meth:`Connection.query` when
+    ``result_max_bytes`` is set and stays armed until the query's whole
+    response (including any follow-up result sets read through
+    ``next_result()``) has been consumed.  The payload of every packet of
+    the response - column definitions, rows, status and error packets - is
+    charged to :attr:`used`; the 4-byte packet headers are not counted and
+    fragments of a split packet add up.
+
+    The object also follows the response structure so that, when the limit
+    is exceeded, the remainder of the response can be drained and discarded
+    within ``result_drain_bytes`` to keep the connection usable.
+    """
+
+    # What the next logical packet on the wire is expected to be.
+    RESULT_START = 0  # first packet of a result (OK, error or field count)
+    FIELD = 1  # column definition
+    FIELDS_EOF = 2  # EOF packet terminating the column definitions
+    ROW = 3  # row packet, or the EOF packet terminating the rows
+    DONE = 4  # the response's final OK, EOF or error packet was read
+    UNKNOWN = 5  # the structure cannot be confirmed; draining is unsafe
+
+    #: Bytes kept of a drained packet for classification.  Enough for the
+    #: field count, and for the server status of an OK or EOF packet.
+    HEAD_SIZE = 24
+    #: Discarded bytes held in memory at a time while draining.
+    CHUNK_SIZE = 64 * 1024
+
+    def __init__(self, connection, max_bytes, drain_bytes):
+        self.connection = connection
+        self.max_bytes = max_bytes
+        self.drain_bytes = drain_bytes
+        self.used = 0
+        self.exceeded = False
+        self.state = self.RESULT_START
+        self.pending_fields = 0
+        self.last_server_status = None
+
+    def check_payload(self, size, logical_head):
+        """Account for the fragment payload of ``size`` bytes whose header
+        was just read, before the payload itself is read.
+
+        ``logical_head`` is the head of the current logical packet when the
+        fragment is a continuation of a split (>16MB) packet, else None.
+        Raises :class:`pymysql.err.ResponseLimitError` when the payload does
+        not fit the budget; a payload that exactly reaches the limit fits.
+        """
+        if size > self.max_bytes - self.used:
+            self.exceed(size, logical_head)
+
+    def charge(self, size):
+        """Charge ``size`` payload bytes that were just read."""
+        self.used += size
+
+    def note_packet(self, data):
+        """Advance the response structure with a fully read logical packet."""
+        self._advance(data, len(data))
+
+    def exceed(self, first_size, logical_head):
+        """Handle a budget exceedance.
+
+        Stops result building, tries to drain the rest of the response
+        within ``drain_bytes`` so the connection stays usable, closes the
+        connection when that is not possible, and always raises
+        :class:`pymysql.err.ResponseLimitError`.
+        """
+        self.exceeded = True
+        conn = self.connection
+        conn._result_budget = None
+        drained = False
+        try:
+            drained = self._drain(first_size, logical_head)
+        except Exception:
+            drained = False
+        if drained:
+            # The response is fully consumed; keep the connection usable.
+            result = conn._result
+            if result is not None:
+                result.unbuffered_active = False
+                result.has_next = False
+                result.connection = None
+            if self.last_server_status is not None:
+                conn.server_status = self.last_server_status
+        else:
+            conn._force_close()
+        raise err.ResponseLimitError(
+            f"query response exceeded the result_max_bytes limit of "
+            f"{self.max_bytes} bytes"
+            + (
+                "; the response was drained and the connection is reusable"
+                if drained
+                else "; the connection was closed"
+            )
+        )
+
+    def _drain(self, first_size, logical_head):
+        """Read and discard the rest of the response.
+
+        ``first_size`` is the unread payload size of the packet that
+        exceeded the budget; its header was already consumed and is not
+        charged.  Every following packet header and payload counts against
+        the drain budget.  Returns True only when the query's final OK, EOF
+        or error packet was reached within the budget.
+        """
+        conn = self.connection
+        left = self.drain_bytes
+        size = first_size
+        need_header = False
+        head = logical_head
+        # A continued logical packet already had at least one full fragment.
+        logical_total = MAX_PACKET_LEN if head is not None else 0
+        while True:
+            if need_header:
+                if left < 4:
+                    return False
+                header = self._drain_read(4)
+                if header is None or len(header) < 4:
+                    return False
+                left -= 4
+                btrl, btrh, seq = struct.unpack("<HBB", header)
+                if seq != conn._next_seq_id:
+                    return False
+                conn._next_seq_id = (conn._next_seq_id + 1) % 256
+                size = btrl + (btrh << 16)
+            if size > left:
+                return False
+            left -= size
+            frag_head = self._drain_read(size)
+            if frag_head is None:
+                return False
+            logical_total += size
+            if head is None:
+                head = frag_head
+            if size == MAX_PACKET_LEN:
+                # The logical packet continues in the next fragment.
+                need_header = True
+                continue
+            self._advance(head, logical_total)
+            if self.state == self.DONE:
+                return True
+            if self.state == self.UNKNOWN:
+                return False
+            head = None
+            logical_total = 0
+            need_header = True
+
+    def _drain_read(self, n):
+        """Read and discard ``n`` bytes, keeping only the head bytes.
+
+        Returns None when the read fails.  Never holds more than
+        CHUNK_SIZE discarded bytes in memory at a time.
+        """
+        head = b""
+        read = self.connection._read_bytes
+        try:
+            while n > 0:
+                chunk = read(min(n, self.CHUNK_SIZE))
+                if not head:
+                    head = chunk[: self.HEAD_SIZE]
+                n -= len(chunk)
+        except Exception:
+            return None
+        return head
+
+    def _advance(self, head, total_len):
+        """Advance the response structure with one logical packet.
+
+        ``head`` holds the first bytes of the payload (the whole payload
+        when it fits in HEAD_SIZE) and ``total_len`` its full length.
+        """
+        first = head[0] if head else None
+        if first == 0xFF:
+            # An error packet terminates the whole response.
+            self.state = self.DONE
+            return
+        if self.state == self.RESULT_START:
+            if first == 0x00 and total_len >= 7:
+                self._finish_statement(self._ok_server_status(head))
+            elif first == 0xFB:
+                # LOAD DATA LOCAL request: local_infile is rejected when a
+                # limit is configured, so this cannot be confirmed.
+                self.state = self.UNKNOWN
+            else:
+                count = self._lenenc_value(head)
+                if count is None:
+                    self.state = self.UNKNOWN
+                else:
+                    self.pending_fields = count
+                    self.state = self.FIELDS_EOF if count == 0 else self.FIELD
+        elif self.state == self.FIELD:
+            self.pending_fields -= 1
+            if self.pending_fields <= 0:
+                self.state = self.FIELDS_EOF
+        elif self.state == self.FIELDS_EOF:
+            if first == 0xFE and total_len < 9:
+                self.state = self.ROW
+            else:
+                self.state = self.UNKNOWN
+        elif self.state == self.ROW and first == 0xFE and total_len < 9:
+            self._finish_statement(self._eof_server_status(head))
+        # DONE and UNKNOWN are terminal.
+
+    def _finish_statement(self, server_status):
+        if server_status is None:
+            self.state = self.UNKNOWN
+            return
+        self.last_server_status = server_status
+        if server_status & SERVER_STATUS.SERVER_MORE_RESULTS_EXISTS:
+            self.state = self.RESULT_START
+        else:
+            self.state = self.DONE
+
+    @staticmethod
+    def _lenenc_value(head):
+        """Read a length-encoded integer from the start of ``head``."""
+        if not head:
+            return None
+        c = head[0]
+        if c < 0xFB:
+            return c
+        if c == 0xFC and len(head) >= 3:
+            return struct.unpack_from("<H", head, 1)[0]
+        if c == 0xFD and len(head) >= 4:
+            low, high = struct.unpack_from("<HB", head, 1)
+            return low + (high << 16)
+        if c == 0xFE and len(head) >= 9:
+            return struct.unpack_from("<Q", head, 1)[0]
+        return None
+
+    @classmethod
+    def _ok_server_status(cls, head):
+        """Extract the server status from an OK packet head, if present."""
+        pos = 1  # skip the 0x00 header
+        for _ in range(2):  # affected_rows, insert_id (length-encoded)
+            value = cls._lenenc_value(head[pos:])
+            if value is None:
+                return None
+            pos += cls._lenenc_size(head[pos])
+        if pos + 2 > len(head):
+            return None
+        return struct.unpack_from("<H", head, pos)[0]
+
+    @staticmethod
+    def _lenenc_size(first_byte):
+        if first_byte < 0xFB:
+            return 1
+        if first_byte == 0xFC:
+            return 3
+        if first_byte == 0xFD:
+            return 4
+        return 9
+
+    @staticmethod
+    def _eof_server_status(head):
+        if len(head) < 5:
+            return None
+        return struct.unpack_from("<H", head, 3)[0]
+
+
 class Connection:
     """
     Representation of a socket with a mysql server.
@@ -163,6 +424,22 @@ class Connection:
         size checks. (default: None, legacy behavior)
     :param max_allowed_packet: Max size of packet sent to server in bytes. (default: 16MB)
         Only used to limit size of "LOAD LOCAL INFILE" data packet smaller than default (16KB).
+    :param result_max_bytes: Max total size, in bytes, of the payload a single
+        query response may have, counted from :meth:`query` until the whole
+        response has been read.  Column definitions, rows, status and error
+        packets all share the same budget; the 4-byte packet headers are not
+        counted, and a response that exactly reaches the limit is allowed.
+        When the limit is exceeded, result building stops and
+        :class:`pymysql.err.ResponseLimitError` is raised.  Cannot be combined
+        with ``local_infile``.  None means no limit. (default: None)
+    :param result_drain_bytes: How many bytes may be read to discard the
+        remainder of an over-limit response, counting from the unread payload
+        of the offending packet and including all following packet headers and
+        payloads.  The connection stays usable only if the query's final OK,
+        EOF or error packet is reached within this budget; otherwise it is
+        closed.  Discarded bytes are held in memory at most 64 KiB at a time
+        and rows are not converted while draining.  Only meaningful together
+        with ``result_max_bytes``. (default: 0 - close on limit)
     :param defer_connect: Don't explicitly connect on construction - wait for connect call.
         (default: False)
     :param auth_plugin_map: A dict of plugin names to a class that processes that plugin.
@@ -186,6 +463,7 @@ class Connection:
     _auth_plugin_name = ""
     _closed = False
     _secure = False
+    _result_budget = None
 
     def __init__(
         self,
@@ -211,6 +489,8 @@ class Connection:
         local_infile=False,
         local_infile_policy=None,
         max_allowed_packet=16 * 1024 * 1024,
+        result_max_bytes=None,
+        result_drain_bytes=0,
         defer_connect=False,
         auth_plugin_map=None,
         read_timeout=None,
@@ -245,6 +525,25 @@ class Connection:
             raise NotImplementedError(
                 "compress and named_pipe arguments are not supported"
             )
+
+        if result_max_bytes is not None and (
+            isinstance(result_max_bytes, bool)
+            or not isinstance(result_max_bytes, int)
+            or result_max_bytes <= 0
+        ):
+            raise ValueError("result_max_bytes must be None or a positive integer")
+        if (
+            isinstance(result_drain_bytes, bool)
+            or not isinstance(result_drain_bytes, int)
+            or result_drain_bytes < 0
+        ):
+            raise ValueError("result_drain_bytes must be a non-negative integer")
+        if result_max_bytes is not None and local_infile:
+            raise ValueError(
+                "result_max_bytes cannot be used together with local_infile"
+            )
+        self._result_max_bytes = result_max_bytes
+        self._result_drain_bytes = result_drain_bytes
 
         self._local_infile = bool(local_infile)
         if self._local_infile:
@@ -377,6 +676,7 @@ class Connection:
         self.cursorclass = cursorclass
 
         self._result = None
+        self._result_budget = None
         self._affected_rows = 0
         self.host_info = "Not connected"
 
@@ -484,6 +784,7 @@ class Connection:
 
     def _force_close(self):
         """Close connection without QUIT message."""
+        self._result_budget = None
         if self._rfile:
             self._rfile.close()
         if self._sock:
@@ -626,6 +927,16 @@ class Connection:
             self._bind_local_infile_statement(sql)
             try:
                 self._execute_command(COMMAND.COM_QUERY, sql)
+                # The response read from here on belongs to this query and
+                # is charged to a fresh budget.  Reads performed by
+                # _execute_command() above finish the *previous* response
+                # and are charged to that query's budget.
+                if self._result_max_bytes is None:
+                    self._result_budget = None
+                else:
+                    self._result_budget = _ResultBudget(
+                        self, self._result_max_bytes, self._result_drain_bytes
+                    )
                 self._affected_rows = self._read_query_result(unbuffered=unbuffered)
             finally:
                 # Authorization never outlives the execute() that created it.
@@ -768,6 +1079,9 @@ class Connection:
 
     def connect(self, sock=None):
         self._closed = False
+        # A fresh connection starts without a response budget; any response
+        # from before belongs to the abandoned socket.
+        self._result_budget = None
         try:
             if sock is None:
                 if self.unix_socket:
@@ -872,6 +1186,8 @@ class Connection:
 
         :raise OperationalError: If the connection to the MySQL server is lost.
         :raise InternalError: If the packet sequence number is wrong.
+        :raise ResponseLimitError: If the packet's payload would exceed the
+            current query's ``result_max_bytes`` budget.
         """
         # Although `socket.settimeout()` may appear fast, it temporarily releases
         # the GIL, which can hurt performance in multithreaded applications.
@@ -881,6 +1197,7 @@ class Connection:
             self._current_timeout = self._read_timeout
 
         buff = []
+        budget = self._result_budget
         while True:
             packet_header = self._read_bytes(4)
             # if DEBUG: dump_packet(packet_header)
@@ -901,7 +1218,16 @@ class Connection:
                 )
             self._next_seq_id = (self._next_seq_id + 1) % 256
 
+            if budget is not None:
+                # The header alone tells whether this fragment's payload fits
+                # the budget; if not, stop before reading it.
+                budget.check_payload(
+                    bytes_to_read, buff[0][: _ResultBudget.HEAD_SIZE] if buff else None
+                )
+
             recv_data = self._read_bytes(bytes_to_read)
+            if budget is not None:
+                budget.charge(bytes_to_read)
             if DEBUG:
                 dump_packet(recv_data)
             buff.append(recv_data)
@@ -909,7 +1235,14 @@ class Connection:
             if bytes_to_read < MAX_PACKET_LEN:
                 break
 
-        packet = packet_type(b"".join(buff), self.encoding)
+        data = b"".join(buff)
+        packet = packet_type(data, self.encoding)
+        if budget is not None:
+            budget.note_packet(data)
+            if budget.state == _ResultBudget.DONE:
+                # The whole response was read within the limit; disarm so
+                # unrelated commands are not charged to this query.
+                self._result_budget = None
         if packet.is_error_packet():
             if self._result is not None and self._result.unbuffered_active is True:
                 self._result.unbuffered_active = False
@@ -1368,6 +1701,7 @@ class Connection:
     InternalError = err.InternalError
     ProgrammingError = err.ProgrammingError
     NotSupportedError = err.NotSupportedError
+    ResponseLimitError = err.ResponseLimitError
 
 
 class MySQLResult:
