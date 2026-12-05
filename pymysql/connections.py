@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import errno
 import os
 import socket
@@ -165,6 +166,11 @@ class Connection:
         Only used to limit size of "LOAD LOCAL INFILE" data packet smaller than default (16KB).
     :param defer_connect: Don't explicitly connect on construction - wait for connect call.
         (default: False)
+    :param atomic_reconnect: Replace an existing session only after a new
+        socket has finished handshake, authentication, charset setup, ``sql_mode``,
+        ``init_command`` and autocommit setup. When enabled, calling
+        ``connect(sock=new_socket)`` on a live connection initializes the new
+        session on a detached copy and swaps it in atomically. (default: False)
     :param auth_plugin_map: A dict of plugin names to a class that processes that plugin.
         The class will take the Connection object as the argument to the constructor.
         The class needs an authenticate method taking an authentication packet as
@@ -212,6 +218,7 @@ class Connection:
         local_infile_policy=None,
         max_allowed_packet=16 * 1024 * 1024,
         defer_connect=False,
+        atomic_reconnect=False,
         auth_plugin_map=None,
         read_timeout=None,
         write_timeout=None,
@@ -246,6 +253,9 @@ class Connection:
                 "compress and named_pipe arguments are not supported"
             )
 
+        if not isinstance(atomic_reconnect, bool):
+            raise TypeError("atomic_reconnect must be a bool")
+
         self._local_infile = bool(local_infile)
         if self._local_infile:
             client_flag |= CLIENT.LOCAL_FILES
@@ -265,6 +275,13 @@ class Connection:
         # Serializes queries so per-execution LOAD LOCAL authorization cannot
         # interleave between threads sharing a connection.
         self._query_lock = threading.Lock()
+        # Atomic reconnection state.  ``_session_epoch`` identifies the
+        # session that produced a result (cursors compare it with the
+        # connection's current epoch); ``_reconnect_lock`` serializes the
+        # swap-in and close().
+        self._atomic_reconnect = atomic_reconnect
+        self._session_epoch = 0
+        self._reconnect_lock = threading.Lock()
         # _LocalInfileStatement for the statement currently in flight, or None.
         self._local_infile_statement = None
 
@@ -465,17 +482,18 @@ class Connection:
 
         :raise Error: If the connection is already closed.
         """
-        if self._closed:
-            raise err.Error("Already closed")
-        self._closed = True
-        if self._sock is None:
-            return
-        send_data = struct.pack("<iB", 1, COMMAND.COM_QUIT)
-        try:
-            with contextlib.suppress(Exception):
-                self._write_bytes(send_data)
-        finally:
-            self._force_close()
+        with self._reconnect_lock:
+            if self._closed:
+                raise err.Error("Already closed")
+            self._closed = True
+            if self._sock is None:
+                return
+            send_data = struct.pack("<iB", 1, COMMAND.COM_QUIT)
+            try:
+                with contextlib.suppress(Exception):
+                    self._write_bytes(send_data)
+            finally:
+                self._force_close()
 
     @property
     def open(self):
@@ -767,92 +785,226 @@ class Connection:
         self.collation = collation
 
     def connect(self, sock=None):
+        """Establish (or replace) the session.
+
+        With ``atomic_reconnect=False`` (the default) this behaves as before:
+        the socket is installed immediately and any failure tears down the
+        connection.
+
+        With ``atomic_reconnect=True``, an already-connected object treats
+        ``sock`` as a replacement: the new session is fully initialized on a
+        detached copy of the connection state first and only swapped in once it
+        is usable.  Until that swap, the existing session (and its cursors)
+        keep working.  See :meth:`_replace_session`.
+        """
+        if self._atomic_reconnect and self._sock is not None and sock is not None:
+            self._replace_session(sock)
+            return
+
         self._closed = False
         try:
             if sock is None:
-                if self.unix_socket:
-                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    sock.settimeout(self.connect_timeout)
-                    sock.connect(self.unix_socket)
-                    self.host_info = "Localhost via UNIX socket"
-                    self._secure = True
-                    if DEBUG:
-                        print("connected using unix_socket")
-                else:
-                    kwargs = {}
-                    if self.bind_address is not None:
-                        kwargs["source_address"] = (self.bind_address, 0)
-                    while True:
-                        try:
-                            sock = socket.create_connection(
-                                (self.host, self.port), self.connect_timeout, **kwargs
-                            )
-                            break
-                        except OSError as e:
-                            if e.errno == errno.EINTR:
-                                continue
-                            raise
-                    self.host_info = "socket %s:%d" % (self.host, self.port)
-                    if DEBUG:
-                        print("connected using socket")
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-
-            self._sock = sock
-            sock.settimeout(self._read_timeout)
-            self._current_timeout = self._read_timeout
-            self._rfile = sock.makefile("rb")
-            self._next_seq_id = 0
-
-            self._get_server_information()
-            self._request_authentication()
-
-            # Send "SET NAMES" query on init for:
-            # - Ensure charset (and collation) is set to the server.
-            #   - collation_id in handshake packet may be ignored.
-            # - If collation is not specified, we don't know what is server's
-            #   default collation for the charset. For example, default collation
-            #   of utf8mb4 is:
-            #   - MySQL 5.7, MariaDB 10.x: utf8mb4_general_ci
-            #   - MySQL 8.0: utf8mb4_0900_ai_ci
-            #
-            # Reference:
-            # - https://github.com/PyMySQL/PyMySQL/issues/1092
-            # - https://github.com/wagtail/wagtail/issues/9477
-            # - https://zenn.dev/methane/articles/2023-mysql-collation (Japanese)
-            self.set_character_set(self.charset, self.collation)
-
-            if self.sql_mode is not None:
-                c = self.cursor()
-                c.execute("SET sql_mode=%s", (self.sql_mode,))
-                c.close()
-
-            if self.init_command is not None:
-                c = self.cursor()
-                c.execute(self.init_command)
-                c.close()
-
-            if self.autocommit_mode is not None:
-                self.autocommit(self.autocommit_mode)
+                sock = self._make_socket()
+            self._attach_session(sock)
         except BaseException as e:
             self._force_close()
+            raise self._wrap_connect_error(e)
 
-            if isinstance(e, OSError):
-                exc = err.OperationalError(
-                    CR.CR_CONN_HOST_ERROR,
-                    f"Can't connect to MySQL server on {self.host!r} ({e})",
+    def _make_socket(self):
+        if self.unix_socket:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(self.connect_timeout)
+            sock.connect(self.unix_socket)
+            self.host_info = "Localhost via UNIX socket"
+            self._secure = True
+            if DEBUG:
+                print("connected using unix_socket")
+            return sock
+
+        kwargs = {}
+        if self.bind_address is not None:
+            kwargs["source_address"] = (self.bind_address, 0)
+        while True:
+            try:
+                sock = socket.create_connection(
+                    (self.host, self.port), self.connect_timeout, **kwargs
                 )
-                # Keep original exception and traceback to investigate error.
-                exc.original_exception = e
-                exc.traceback = traceback.format_exc()
-                if DEBUG:
-                    print(exc.traceback)
-                raise exc
+                break
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                raise
+        self.host_info = "socket %s:%d" % (self.host, self.port)
+        if DEBUG:
+            print("connected using socket")
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        return sock
 
-            # If e is neither DatabaseError or IOError, It's a bug.
-            # But raising AssertionError hides original error.
-            # So just reraise it.
+    def _attach_session(self, sock):
+        """Install ``sock`` and run the full session initialization.
+
+        Used for the first connection and for the default (non-atomic)
+        ``connect()`` path, where the socket must become the live socket
+        immediately (so that a server that stalls during the handshake blocks
+        the caller).
+        """
+        self._sock = sock
+        sock.settimeout(self._read_timeout)
+        self._current_timeout = self._read_timeout
+        self._rfile = sock.makefile("rb")
+        self._next_seq_id = 0
+
+        self._initialize_session()
+
+    def _initialize_session(self):
+        """Handshake, authenticate and apply the configured session state."""
+        self._get_server_information()
+        self._request_authentication()
+
+        # Send "SET NAMES" query on init for:
+        # - Ensure charset (and collation) is set to the server.
+        #   - collation_id in handshake packet may be ignored.
+        # - If collation is not specified, we don't know what is server's
+        #   default collation for the charset. For example, default collation
+        #   of utf8mb4 is:
+        #   - MySQL 5.7, MariaDB 10.x: utf8mb4_general_ci
+        #   - MySQL 8.0: utf8mb4_0900_ai_ci
+        #
+        # Reference:
+        # - https://github.com/PyMySQL/PyMySQL/issues/1092
+        # - https://github.com/wagtail/wagtail/issues/9477
+        # - https://zenn.dev/methane/articles/2023-mysql-collation (Japanese)
+        self.set_character_set(self.charset, self.collation)
+
+        if self.sql_mode is not None:
+            c = self.cursor()
+            c.execute("SET sql_mode=%s", (self.sql_mode,))
+            c.close()
+
+        if self.init_command is not None:
+            c = self.cursor()
+            c.execute(self.init_command)
+            c.close()
+
+        if self.autocommit_mode is not None:
+            self.autocommit(self.autocommit_mode)
+
+    def _wrap_connect_error(self, e):
+        if isinstance(e, OSError):
+            exc = err.OperationalError(
+                CR.CR_CONN_HOST_ERROR,
+                f"Can't connect to MySQL server on {self.host!r} ({e})",
+            )
+            # Keep original exception and traceback to investigate error.
+            exc.original_exception = e
+            exc.traceback = traceback.format_exc()
+            if DEBUG:
+                print(exc.traceback)
+            return exc
+        # If e is neither DatabaseError or IOError, It's a bug.
+        # But raising AssertionError hides original error.
+        # So just reraise it.
+        return e
+
+    def _replace_session(self, sock):
+        """Initialize ``sock`` as a new session and swap it in atomically.
+
+        The new session is built on a detached shallow copy of this
+        connection, so the live session (and its cursors) keep working for the
+        whole handshake/authentication/init phase.  Only when the builder is
+        fully initialized is it committed here.  If initialization fails, only
+        the new socket is closed and the exception propagates unchanged; the
+        old session, its transaction and cursor progress stay intact and the
+        caller may retry with another socket.
+        """
+        with self._reconnect_lock:
+            if self._closed:
+                raise err.InterfaceError("Connection already closed")
+            # Freeze the epoch before doing any work.  Two replacements begun
+            # from the same session both see this value; the first to commit
+            # wins and the other is discarded as stale.
+            start_epoch = self._session_epoch
+
+        builder = copy.copy(self)
+        builder._sock = None
+        builder._rfile = None
+        builder._result = None
+        # Reset per-socket security/auth state so the replacement authenticates
+        # from the same starting point as a brand new connection would.  The
+        # configured ``ssl``/``_ssl_required`` flags are preserved, so the
+        # handshake still attempts (or requires) TLS exactly as configured.
+        builder._secure = False
+        builder._auth_plugin_name = ""
+        # The new session performs its own init queries on its own socket; it
+        # must not share the live session's query lock, otherwise a stalled
+        # replacement would block queries on the old session.
+        builder._query_lock = threading.Lock()
+
+        try:
+            # Blocks the caller while reading the server handshake, exactly
+            # like the default path, but only touches the detached builder.
+            builder._attach_session(sock)
+        except BaseException:
+            builder._force_close()
             raise
+
+        self._commit_session(builder, start_epoch)
+
+    def _commit_session(self, builder, start_epoch):
+        """Swap a fully initialized builder session into this connection."""
+        with self._reconnect_lock:
+            if self._closed or self._session_epoch != start_epoch:
+                stale = True
+                previous_sock = previous_rfile = None
+            else:
+                stale = False
+                previous_sock, previous_rfile = self._sock, self._rfile
+                self._sock = builder._sock
+                self._rfile = builder._rfile
+                self._next_seq_id = builder._next_seq_id
+                self._current_timeout = builder._current_timeout
+                for name in (
+                    "protocol_version",
+                    "server_version",
+                    "server_thread_id",
+                    "salt",
+                    "server_capabilities",
+                    "server_language",
+                    "server_charset",
+                    "server_status",
+                    "_auth_plugin_name",
+                    "client_flag",
+                    "user",
+                    "db",
+                    "server_public_key",
+                    "_secure",
+                    "charset",
+                    "encoding",
+                    "collation",
+                ):
+                    setattr(self, name, getattr(builder, name))
+                # The old result belongs to the retired session.  Clearing it
+                # keeps new commands from trying to drain it on the new socket.
+                self._result = None
+                self._affected_rows = 0
+                self._session_epoch += 1
+
+        if stale:
+            # The replacement lost the race (or the connection was closed):
+            # close only the new session's network resources.
+            new_sock, new_rfile = builder._sock, builder._rfile
+            builder._sock = None
+            builder._rfile = None
+            _close_socket(new_sock, new_rfile)
+            raise err.InterfaceError(
+                "Connection was replaced while the new session was initializing"
+            )
+        # Detach the builder from the now-live socket so its __del__ (which is
+        # _force_close) cannot close the socket the connection just adopted.
+        builder._sock = None
+        builder._rfile = None
+        _close_socket(previous_sock, previous_rfile)
 
     def write_packet(self, payload):
         """Writes an entire "mysql packet" in its entirety to the network
@@ -983,12 +1135,17 @@ class Connection:
         # If the last query was unbuffered, make sure it finishes before
         # sending new commands
         if self._result is not None:
-            if self._result.unbuffered_active:
-                warnings.warn("Previous unbuffered result was left incomplete")
-                self._result._finish_unbuffered_query()
-            while self._result.has_next:
-                self.next_result()
-            self._result = None
+            if self._result.stale:
+                # The result belongs to a retired session; its stream lives on
+                # the old socket and must not be drained here.
+                self._result = None
+            else:
+                if self._result.unbuffered_active:
+                    warnings.warn("Previous unbuffered result was left incomplete")
+                    self._result._finish_unbuffered_query()
+                while self._result.has_next:
+                    self.next_result()
+                self._result = None
 
         if isinstance(sql, str):
             sql = sql.encode(self.encoding)
@@ -1376,6 +1533,11 @@ class MySQLResult:
         :type connection: Connection
         """
         self.connection = connection
+        # Remember which session produced this result.  An atomic reconnect
+        # bumps Connection._session_epoch, so results owned by the retired
+        # session become stale and must never read from the new socket.
+        self._origin = connection
+        self._session_epoch = connection._session_epoch
         self.affected_rows = None
         self.insert_id = None
         self.server_status = None
@@ -1387,8 +1549,17 @@ class MySQLResult:
         self.has_next = None
         self.unbuffered_active = False
 
+    @property
+    def stale(self):
+        """True if the session that produced this result has been replaced."""
+        origin = self._origin
+        return origin is not None and origin._session_epoch != self._session_epoch
+
     def __del__(self):
         if self.unbuffered_active:
+            if self.stale:
+                # Never drain an old stream through the replacement socket.
+                return
             self._finish_unbuffered_query()
 
     def read(self):
@@ -1509,10 +1680,19 @@ class MySQLResult:
         self._get_descriptions()
         self._read_rowdata_packet()
 
+    def _ensure_current_session(self):
+        if self.stale:
+            raise err.InterfaceError(
+                0,
+                "Result set belongs to a session that was replaced by reconnect",
+            )
+
     def _read_rowdata_packet_unbuffered(self):
         # Check if in an active query
         if not self.unbuffered_active:
             return
+
+        self._ensure_current_session()
 
         # EOF
         packet = self.connection._read_packet()
@@ -1531,6 +1711,11 @@ class MySQLResult:
         # After much reading on the MySQL protocol, it appears that there is,
         # in fact, no way to stop MySQL from sending all the data after
         # executing a query, so we just spin, and wait for an EOF packet.
+        if self.stale:
+            raise err.InterfaceError(
+                0,
+                "Unbuffered result belongs to a session that was replaced by reconnect",
+            )
         while self.unbuffered_active:
             try:
                 packet = self.connection._read_packet()
@@ -1624,6 +1809,16 @@ class MySQLResult:
         eof_packet = self.connection._read_packet()
         assert eof_packet.is_eof_packet(), "Protocol error, expecting EOF"
         self.description = tuple(description)
+
+
+def _close_socket(sock, rfile):
+    """Close a socket and its file without sending a QUIT message."""
+    if rfile is not None:
+        with contextlib.suppress(Exception):
+            rfile.close()
+    if sock is not None:
+        with contextlib.suppress(Exception):
+            sock.close()
 
 
 def _send_local_file(filename: str, conn: Connection):

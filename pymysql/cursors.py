@@ -56,6 +56,12 @@ class Cursor:
         conn = self.connection
         if conn is None:
             return
+        if self._result_is_stale():
+            # Never advance to the retired session's remaining result sets
+            # (or touch the replacement session) while closing.
+            self._result = None
+            self.connection = None
+            return
         try:
             while self.nextset():
                 pass
@@ -78,6 +84,10 @@ class Cursor:
         if not self._executed:
             raise err.ProgrammingError("execute() first")
 
+    def _result_is_stale(self):
+        result = self._result
+        return result is not None and result.stale
+
     def _conv_row(self, row):
         return row
 
@@ -91,7 +101,20 @@ class Cursor:
         """Get the next query set."""
         conn = self._get_db()
         current_result = self._result
-        if current_result is None or current_result is not conn._result:
+        if current_result is None:
+            return None
+        if current_result.stale:
+            # The result belongs to a replaced session.  If advancing would
+            # still have to read that session (a partially consumed unbuffered
+            # stream, or buffered result sets that are still outstanding),
+            # refuse rather than reading the replacement session.
+            if current_result.unbuffered_active or current_result.has_next:
+                raise err.InterfaceError(
+                    0,
+                    "Result set belongs to a session that was replaced by reconnect",
+                )
+            return None
+        if current_result is not conn._result:
             return None
         if not current_result.has_next:
             return None
@@ -162,8 +185,14 @@ class Cursor:
         If args is a list or tuple, %s can be used as a placeholder in the query.
         If args is a dict, %(name)s can be used as a placeholder in the query.
         """
-        while self.nextset():
-            pass
+        if self._result_is_stale():
+            # The old result belongs to a replaced session.  Do not try to
+            # drain it through the new socket; a fresh execute() simply starts
+            # over on the new session.
+            self._clear_result()
+        else:
+            while self.nextset():
+                pass
 
         if args is not None:
             query = self._mogrify(query, args)
@@ -419,6 +448,13 @@ class SSCursor(Cursor):
         if conn is None:
             return
 
+        if self._result_is_stale():
+            # The old stream lives on the retired socket; there is nothing to
+            # drain, and reading the replacement session would be wrong.
+            self._result = None
+            self.connection = None
+            return
+
         if self._result is not None and self._result is conn._result:
             self._result._finish_unbuffered_query()
 
@@ -442,6 +478,11 @@ class SSCursor(Cursor):
 
     def read_next(self):
         """Read next row."""
+        if self._result_is_stale() and self._result.unbuffered_active:
+            raise err.InterfaceError(
+                0,
+                "Unbuffered result belongs to a session that was replaced by reconnect",
+            )
         return self._conv_row(self._result._read_rowdata_packet_unbuffered())
 
     def fetchone(self):
@@ -473,6 +514,11 @@ class SSCursor(Cursor):
     def fetchmany(self, size=None):
         """Fetch many."""
         self._check_executed()
+        if self._result_is_stale() and self._result.unbuffered_active:
+            raise err.InterfaceError(
+                0,
+                "Unbuffered result belongs to a session that was replaced by reconnect",
+            )
         if size is None:
             size = self.arraysize
 
@@ -492,6 +538,11 @@ class SSCursor(Cursor):
 
     def scroll(self, value, mode="relative"):
         self._check_executed()
+        if self._result_is_stale() and self._result.unbuffered_active:
+            raise err.InterfaceError(
+                0,
+                "Unbuffered result belongs to a session that was replaced by reconnect",
+            )
 
         if mode == "relative":
             if value < 0:

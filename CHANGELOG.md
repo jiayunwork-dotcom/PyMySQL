@@ -17,6 +17,32 @@
   stateless and safe to share between connections and threads.  Without a
   policy the previous `local_infile` behavior is unchanged.
 
+* Add the `atomic_reconnect` connection option (default `False`) for
+  connection pools that rotate sockets under a live session (for example
+  audit connections).  `pymysql.connect()` and the `Connection` constructor
+  accept it; non-boolean values raise `TypeError`.  When enabled, calling
+  `connect(sock=new_socket)` on an already-connected object builds the new
+  session on a detached copy (handshake, authentication, `SET NAMES`,
+  `sql_mode`, `init_command` and autocommit all replay from the original
+  configuration) and swaps it in atomically:
+  - While the replacement is initializing, the old session and its cursors
+    keep working, including an old `SSCursor` still streaming rows or
+    while the new socket stalls reading the handshake.
+  - If initialization fails, the caller receives the original exception, only
+    the new socket is closed, and the old session, its transaction and cursor
+    position are left intact so another socket can be retried.
+  - Two replacements begun from the same session both succeed at
+    initialization at most one is committed; the loser raises
+    `pymysql.err.InterfaceError` and closes its own socket.  A replacement
+    that completes after an explicit `close()` is treated the same way.
+  - After the swap only the new session answers queries.  Buffered rows of a
+    plain `Cursor` remain readable; an old `SSCursor` whose stream is not
+    finished raises `InterfaceError` from `read_next`, `fetchone`, `fetchall`,
+    `fetchall_unbuffered()`, `fetchmany`, `scroll`, iteration and
+    `nextset` (when more result sets remain).  Old cursors can still be
+    `close()`d without reading or clearing anything through the new session,
+    and an unclosed cursor's next `execute()` runs on the new session.
+
 ## v1.2.4 (security fix)
 
 Release date: 2026-11-09
